@@ -11,10 +11,21 @@ FLAGS = {'vpn':'VPN', 'proxy':'代理', 'residential_proxy':'住宅代理', 'tor
 TYPES = {'Residential IP':'住宅 IP', 'Datacenter IP':'机房 IP', 'Data Center IP':'机房 IP',
          'Hosting IP':'机房 IP', 'Mobile IP':'移动 IP', 'Business IP':'商业 IP'}
 
+def api_refusal(payload):
+    # Map recognized service messages to fixed labels. Never log raw API text.
+    message=json.dumps(payload,ensure_ascii=False).casefold()
+    if any(x in message for x in ('rate limit','too many requests','请求频率')):
+        return ValueError('CleanIP API 请求频率受限（服务端拒绝）')
+    if any(x in message for x in ('quota','daily limit','每日额度','配额')):
+        return ValueError('CleanIP API 查询额度受限')
+    if any(x in message for x in ('unauthorized','invalid api key','permission denied','无权限')):
+        return ValueError('CleanIP API 授权被拒绝')
+    return ValueError('CleanIP API 查询被拒绝，具体原因未确认')
+
 def parse_result(result, expected):
     import ip_quality as q
     if not isinstance(result, dict) or result.get('isError'):
-        raise ValueError('CleanIP API 查询被拒绝，请核对密钥权限或每日额度')
+        raise api_refusal(result)
     obj = result.get('structuredContent')
     if obj is None:
         texts = [x.get('text','') for x in result.get('content',[]) if x.get('type')=='text']
@@ -23,7 +34,7 @@ def parse_result(result, expected):
         try:obj = json.loads(texts[0])
         except (ValueError, TypeError):raise ValueError('CleanIP API 返回结构变化') from None
     if not isinstance(obj, dict) or obj.get('error') or obj.get('ok') is False:
-        raise ValueError('CleanIP API 查询被拒绝，请核对密钥权限或每日额度')
+        raise api_refusal(obj)
     if public_ip(obj.get('ip')) != public_ip(expected):
         raise ValueError('CleanIP API 查询IP不符，未采用结果')
     value = q.score(obj.get('cleanip_score'))
@@ -48,14 +59,18 @@ def parse_result(result, expected):
     label = str(obj.get('ip_type') or '未知类型')[:80]
     native = {'native':'原生 IP','broadcast':'广播 IP'}.get(obj.get('native_or_broadcast'),'归属待确认')
     url = 'https://cleanip.io/'+public_ip(expected)
-    result = {'ip':public_ip(expected),'score':value,'grade':grade,'risk':None,
+    separate_score=obj.get('risk_score',risk.get('risk_score'))
+    if type(separate_score) not in (int,float) or not 0<=separate_score<=100:
+        separate_score=None
+    result = {'ip':public_ip(expected),'score':value,'grade':grade,'risk':separate_score,
               'flags':'、'.join(hits) or ('未检出（API 摘要）' if items else '标记未提供'),
               'ip_type':TYPES.get(label,label),'native_type':native,
-              'location':{k:str(location.get(k) or '')[:100] for k in ('country','region','city')},
+              'location':{k:str(location.get(k) or '')[:100] for k in
+                          ('country','country_code','region','city','district','country_en','region_en','city_en','district_en') if location.get(k)},
               'query_method':'CleanIP 官方 MCP（授权 API 摘要）','query_url':url,
               'risk_details':{'ip':public_ip(expected),'scope':'api_summary','hits':hits,'items':items,
                               'url':url,'data_as_of':str(obj.get('data_as_of') or '未提供')[:80]},
-              'coverage_note':'API 未提供独立风险分和网页全部24项核验状态；未返回的细项不代表通过。'}
+              'coverage_note':'API 只提供风险摘要；未返回的细项不代表通过。'}
     # Keep returned evidence available to tooltips without interpreting absent findings.
     result['api_evidence'] = {k:obj[k] for k in ('risk','network','scenario_scores','scenario_limited_by',
                              'findings','risk_factors','positive_factors','verdict') if k in obj}
@@ -77,7 +92,7 @@ def decode_rpc(body, content_type, ident):
     if not isinstance(obj,dict) or obj.get('jsonrpc')!='2.0' or obj.get('id')!=ident:
         raise ValueError('CleanIP API 响应ID不符')
     if obj.get('error'):
-        raise ValueError('CleanIP API 查询被拒绝，请核对密钥权限或每日额度')
+        raise api_refusal(obj['error'])
     if not isinstance(obj.get('result'),dict):raise ValueError('CleanIP API 响应缺少结果')
     return obj['result']
 
@@ -91,7 +106,7 @@ class Client:
         owner=self.owner
         def check():
             if owner is not None and owner.isInterruptionRequested():raise OSError('检测已取消')
-            if self.pipe.configs().get('mode') not in ('rule','global'):raise OSError('检测已取消：代理模式改变')
+            if not q.probe_mode_active(self.pipe):raise q.ProbeCancelled('检测已取消：代理模式改变')
         check()
         conn=http.client.HTTPSConnection('127.0.0.1',q.PROBE_PORT,timeout=10,context=ssl.create_default_context())
         conn.set_tunnel('cleanip.io',443)
@@ -142,7 +157,7 @@ class Client:
         ip=public_ip(ip)
         if not self.ready:
             init=self._request('initialize',{'protocolVersion':self.protocol,'capabilities':{},
-                 'clientInfo':{'name':'NetMonitor','version':'22.0.13'}})
+                 'clientInfo':{'name':'NetMonitor','version':'22.0.22'}})
             protocol=init.get('protocolVersion')
             if protocol not in ('2024-11-05','2025-03-26','2025-06-18'):
                 raise ValueError('CleanIP API 协议版本暂不支持')

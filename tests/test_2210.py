@@ -27,7 +27,7 @@ class Fixes2210(unittest.TestCase):
         self.assertEqual(comparison(a,b),'different')
     def test_english_fallback_chinese_and_unknown_preserved(self):
         r={'ippure':{'location':{'country':'United States','region':'California','city':'Los Angeles'}}}
-        self.assertEqual(location_display(r)[0],'加利福尼亚州 · 洛杉矶')
+        self.assertEqual(location_display(r)[0],'加利福尼亚州 · 洛杉矶县 · 洛杉矶')
         r={'ippure':{'location':{'country':'Japan','region':'Tokyo','city':'Edogawa'}}}
         self.assertEqual(location_display(r)[0],'东京 · 江户川')
         r={'ippure':{'location':{'country':'Example','city':'UnlistedPlace'}}}

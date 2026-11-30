@@ -12,6 +12,8 @@ class QueryCacheTests(unittest.TestCase):
         with patch.object(a.q,'proxy_get',side_effect=request),fixtures.authorized_client(request):r=a.collect_quality(p,'N')
         # Model an earlier successful IPv6 public-interface observation.
         r['observations'].append({'source':'ippure','data':{'ip':'2606:4700::1111','score':None,'residential':True}})
+        for ip in r['observed_ips']:
+            r['observations'].append({'source':'ipin','data':{'ip':ip,'location':{'country':'US'}}})
         e=QualityEvidence();e.record(('p','N'),r)
         return p,request,browser,calls,state,r,e
     def test_select_family_reuses_both_sites_without_external_calls(self):

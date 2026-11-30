@@ -11,6 +11,7 @@ import re
 import ssl
 import time
 import logging
+from contextlib import contextmanager
 UNKNOWN_TYPE_LABELS = {'','未知','未知 ip','未知类型','未知类型 ip','待确认','未识别',
                        'unknown','unknown ip','unknown type','n/a','—','-'}
 from cleanip_details import parse_report
@@ -18,6 +19,33 @@ import ui_theme as theme
 
 PROBE_GROUP = 'NetMonitor-IP-Check'
 PROBE_PORT = 17893
+
+class ProbeControlError(OSError):
+    """The probe could not verify controller state."""
+
+class ProbeCancelled(OSError):
+    """The owner stopped the work or the controller confirmed direct mode."""
+
+def probe_mode_active(pipe):
+    mode=pipe.configs().get('mode')
+    if mode in ('rule','global'):return True
+    if mode=='direct':return False
+    detail=getattr(pipe,'last_error','') or '无有效模式'
+    raise ProbeControlError('控制接口暂不可用：'+str(detail)[:120])
+
+@contextmanager
+def selected_probe_node(pipe,node,errors=None):
+    from pipe_client import MihomoPipe
+    cleanup=pipe.fixed_session() if isinstance(pipe,MihomoPipe) else None
+    try:
+        if not pipe.select_probe_node(node):raise ValueError('无法设置检测专用出口')
+        yield
+    finally:
+        restored=cleanup.reset_probe_if_selected(node) if cleanup else pipe.select_probe_node('REJECT')
+        if not restored:
+            logging.getLogger('netmonitor').warning('IP quality cleanup failed: dedicated selector could not return to REJECT')
+            if errors is None:raise ProbeControlError('专用检测组归位未确认')
+            errors['cleanup']='专用检测组归位未确认'
 GROUP_TYPES = {'Selector','URLTest','Fallback','LoadBalance'}
 AI_DOMAINS = ('chatgpt.com','openai.com','claude.ai','anthropic.com','gemini.google.com')
 
@@ -147,7 +175,7 @@ def parse_cleanip(body):
     location=re.search(r'^\s*归属地\s+([^\r\n]+)',text,re.M)
     if location:
         parts=[x.strip() for x in location[1].split('·') if x.strip()]
-        result['location']={'country':parts[0] if parts else '', 'parts':parts[1:3]}
+        result['location']={'country':parts[0] if parts else '', 'parts':parts[1:]}
     for field,pattern in (('ip_type',r'^\s*IP 类型\s+([^\r\n]+)'),('native_type',r'^\s*原生\s*/\s*广播\s+([^\r\n]+)')):
         found=re.search(pattern,text,re.M)
         if found:
@@ -214,17 +242,18 @@ def connection_for_port(pipe,port,owner=None,attempts=3):
 
 class FixedTargetHTTPS(http.client.HTTPSConnection):
     """CONNECT a literal destination while validating TLS against the service name."""
-    def __init__(self,port,host,target):
-        super().__init__('127.0.0.1',port,timeout=10,context=ssl.create_default_context(),source_address=('127.0.0.2',0))
+    def __init__(self,port,host,target,timeout=10):
+        super().__init__('127.0.0.1',port,timeout=timeout,context=ssl.create_default_context(),source_address=('127.0.0.2',0))
         self.service_host=host
         self.set_tunnel(target,443,headers={'Host':('['+target+']' if ':' in target else target)+':443'})
     def connect(self):
         http.client.HTTPConnection.connect(self)
         self.sock=self._context.wrap_socket(self.sock,server_hostname=self.service_host)
 
-def resolve_target(pipe,host,family):
+def resolve_target(pipe,host,family,owner=None):
     qtype='A' if family==4 else 'AAAA'
-    data=pipe.get('/dns/query?name='+host+'&type='+qtype) or {}
+    path='/dns/query?name='+host+'&type='+qtype
+    data=(pipe.get(path,owner=owner) if owner is not None else pipe.get(path)) or {}
     for answer in data.get('Answer',[])[:32]:
         if answer.get('type')!=(1 if family==4 else 28):continue
         try:address=ipaddress.ip_address(answer.get('data',''))
@@ -239,16 +268,17 @@ def retry_ipv4_allowed(exc):
     if any(x in message for x in ('403','429','401','验证','未允许','出口未能核实','取消')):return False
     return isinstance(exc,(OSError,ValueError,KeyError,TypeError))
 
-def proxy_get(pipe,host,path,port,node=None,owner=None,hold=False,max_bytes=262144,family=None):
+def proxy_get(pipe,host,path,port,node=None,owner=None,hold=False,max_bytes=262144,family=None,timeout=10):
     """Never follow redirects or fall back to direct access. Check real chain."""
-    allowed={'my.ippure.com','cleanip.io','chatgpt.com','ipv4.icanhazip.com','ipv6.icanhazip.com'}
+    allowed={'my.ippure.com','cleanip.io','chatgpt.com','ipv4.icanhazip.com','ipv6.icanhazip.com',
+             'api.ipify.org','api6.ipify.org','my.ipin.io'}
     if host not in allowed:raise ValueError('未允许的检测地址')
-    if family in (4,6):conn=FixedTargetHTTPS(port,host,resolve_target(pipe,host,family))
+    if family in (4,6):conn=FixedTargetHTTPS(port,host,resolve_target(pipe,host,family,owner),timeout)
     elif node is None and host=='chatgpt.com':
         conn=http.client.HTTPConnection('127.0.0.1',port,timeout=8)
         conn.set_tunnel(host,443)
     else:
-        conn=http.client.HTTPSConnection('127.0.0.1',port,timeout=10,context=ssl.create_default_context())
+        conn=http.client.HTTPSConnection('127.0.0.1',port,timeout=timeout,context=ssl.create_default_context())
         conn.set_tunnel(host,443)
     if owner is not None:owner.connection=conn
     try:
@@ -301,12 +331,11 @@ def collect_quality(pipe,node,owner=None,family=None):
     group=snapshot.get('proxies',{}).get(PROBE_GROUP,{})
     if group.get('type')!='Selector' or node not in group.get('all',[]) or not proxy_leaf(snapshot,node):
         raise ValueError('检测入口或目标节点不可用')
-    if not pipe.select_probe_node(node):raise ValueError('无法设置检测专用出口')
-    try:
+    with selected_probe_node(pipe,node,result['errors']):
         for label,host,path,parser in (('ippure','my.ippure.com','/v1/info',parse_ippure),('cleanip','cleanip.io','/cli',parse_cleanip)):
             if owner is not None and owner.isInterruptionRequested():return dict(result,cancelled=True)
             try:
-                if pipe.configs().get('mode') not in ('rule','global'):
+                if not probe_mode_active(pipe):
                     return dict(result,cancelled=True)
                 body,_=proxy_get(pipe,host,path,PROBE_PORT,node,owner,**({'family':family} if family else {}))
                 parsed=parser(body)
@@ -322,7 +351,11 @@ def collect_quality(pipe,node,owner=None,family=None):
                 result['errors'][label]=str(exc)[:180]
                 if label=='ippure' and family is None and retry_ipv4_allowed(exc):
                     if owner is not None and owner.isInterruptionRequested():return dict(result,cancelled=True)
-                    if pipe.configs().get('mode') not in ('rule','global'):return dict(result,cancelled=True)
+                    try:
+                        if not probe_mode_active(pipe):return dict(result,cancelled=True)
+                    except ProbeControlError as error:
+                        result['errors']['request']=str(error)
+                        return result
                     result['ippure_retry']='IPv4补测一次'
                     try:
                         body,_=proxy_get(pipe,host,path,PROBE_PORT,node,owner,family=4)
@@ -337,7 +370,7 @@ def collect_quality(pipe,node,owner=None,family=None):
         clean_observation=next((x['data'] for x in reversed(result['observations']) if x['source']=='cleanip'),None)
         if clean_observation:
             try:
-                if pipe.configs().get('mode') not in ('rule','global'):return dict(result,cancelled=True)
+                if not probe_mode_active(pipe):return dict(result,cancelled=True)
                 ip=clean_observation['ip']
                 body,_=proxy_get(pipe,'cleanip.io','/'+ip,PROBE_PORT,node,owner,max_bytes=2*1024*1024)
                 clean_observation['risk_details']=parse_report(body,ip)
@@ -346,10 +379,6 @@ def collect_quality(pipe,node,owner=None,family=None):
         if result.get('ippure') and result.get('cleanip'):
             result['ip_mismatch']=result['ippure']['ip']!=result['cleanip']['ip']
         return result
-    finally:
-        # Only our dedicated selector; never restore/change ordinary groups.
-        if not pipe.select_probe_node('REJECT'):
-            logging.getLogger('netmonitor').warning('IP quality cleanup failed: dedicated selector could not return to REJECT')
 
 
 def require_family(result,source,item,family):

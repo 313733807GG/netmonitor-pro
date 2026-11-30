@@ -103,7 +103,8 @@ class MCPTests(unittest.TestCase):
   p,request,unused,calls,state=fixtures.AddressTests().setup_case(True)
   cache={'discovery':{'ips':{'4':'1.1.1.1'},'errors':{}},'records':[
    {'source':'cleanip','data':m.parse_result(sample(),'1.1.1.1')},
-   {'source':'ippure','data':{'ip':'1.1.1.1','score':3}}]}
+   {'source':'ippure','data':{'ip':'1.1.1.1','score':3}},
+   {'source':'ipin','data':{'ip':'1.1.1.1','location':{}}}]}
   with patch.object(credentials,'load_key') as loader,patch.object(a,'CleanIPClient') as client:
    result=a.collect_quality(p,'N',family=4,cache=cache)
   loader.assert_not_called();client.assert_not_called();self.assertEqual(len(result['reused']),2)
@@ -126,4 +127,5 @@ class RetryGuardTests(unittest.TestCase):
  def test_other_site_timeout_does_not_retry_cleanip_access_barrier(self):
   retry=QualityRetry();key=('p','N')
   retry.completed(key,{'errors':{'cleanip':'CleanIP API HTTP 429：额度受限','ippure':'timeout'}},0)
-  self.assertFalse(retry.due(key,100))
+  self.assertTrue(retry.due(key,100))
+  self.assertIn('429',retry.consume(key))

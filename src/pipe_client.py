@@ -99,7 +99,35 @@ class MihomoPipe(ControllerTransport):
             return False
 
     def connections(self):
-        return self.get("/connections") or {}
+        snapshot = self.get("/connections") or {}
+        # Mihomo serializes an idle tracker list as JSON null.
+        if "connections" in snapshot and snapshot["connections"] is None:
+            snapshot["connections"] = []
+        return snapshot
+
+    def reset_probe_if_selected(self, expected):
+        """Clean up only our leaf on this fixed endpoint, including a lost PUT reply."""
+        from ip_quality import PROBE_GROUP
+        from urllib.parse import quote
+        channel=self._chan
+        if channel is None:return False
+        path='/proxies/'+quote(PROBE_GROUP,safe='')
+        for attempt in range(3):
+            try:
+                status,raw=self._exchange(channel,path,2)
+                if status in (401,403):return False
+                if status!=200:continue
+                group=json.loads(raw)
+                if not isinstance(group,dict) or group.get('type')!='Selector' or not group.get('now'):
+                    return False
+                if group['now']!=expected:return True
+                if attempt==2 or 'REJECT' not in group.get('all',[]):return False
+                status,_=self._exchange(channel,path,3,method='PUT',payload={'name':'REJECT'})
+                if status in (200,204):return True
+                if status in (401,403):return False
+            except (OSError,ValueError,TypeError):
+                pass
+        return False
 
     def configs(self):
         return self.get("/configs") or {}

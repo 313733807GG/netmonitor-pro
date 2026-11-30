@@ -40,13 +40,14 @@ from traffic_history import TrafficHistoryStore, parse_traffic_multiplier
 from diagnostics import LOG, setup_logging, display_text
 from monitoring_state import (route_evidence, probe_selection, mode_label, latency_style,
                               strict_route_state, proxy_switch_state)
-from status_ui import TypeBadges, mode_rich_text, ElidedLabel
+from status_ui import (TypeBadges, mode_rich_text, ElidedLabel, RiskLabel,
+                       RiskContinuationLabel, LocationLabel, AddressPriorityRow)
 import ui_theme as theme
 from title_controls import title_icon, history_button_css, PIN_BUTTON_CSS, CLOSE_BUTTON_CSS
 from dropdown_controls import ArrowComboBox, FixedLabelComboBox
 from proxy_clients import CLIENT_LABELS, gui_process_matches
 from proxy_runtime import flclash_runtime
-from cleanip_details import risk_display
+from cleanip_details import risk_line
 from ip_quality import quality_feedback
 from address_quality import collect_quality
 from quality_retry import QualityRetry
@@ -270,11 +271,12 @@ def resolve_connection_owner(metadata_process="", metadata_path="",
 
 HEALTH_PROBE_HOSTS = {
     "chatgpt.com", "openai.com",
-    "www.gstatic.com", "my.ippure.com", "cleanip.io", "ipwho.is", "rdap.org",
+    "www.gstatic.com", "my.ippure.com", "my.ipin.io", "cleanip.io", "ipwho.is", "rdap.org",
     "rdap.arin.net", "rdap.apnic.net", "rdap.db.ripe.net",
     "rdap.lacnic.net", "rdap.afrinic.net",
 }
 AI_PROBE_URL = "https://chatgpt.com/cdn-cgi/trace"
+NODE_DELAY_URL = "http://cp.cloudflare.com/generate_204"
 AI_HEALTH_TARGETS = (
     ("ChatGPT", AI_PROBE_URL),
     ("OpenAI", "https://openai.com/favicon.ico"),
@@ -752,6 +754,7 @@ class CancelableNetworkWorker(QThread):
 
 class IPQualityWorker(CancelableNetworkWorker):
     done = Signal(object)
+    progress = Signal(object)
 
     def __init__(self, pipe, node='', port=0, parent=None, family=None, cache=None, force=False):
         super().__init__(parent)
@@ -772,7 +775,8 @@ class IPQualityWorker(CancelableNetworkWorker):
     def run(self):
         try:
             if self.node:
-                result = collect_quality(self.pipe, self.node, self, family=self.family, cache=self.query_cache, force=self.force_query)
+                result = collect_quality(self.pipe, self.node, self, family=self.family, cache=self.query_cache,
+                                         force=self.force_query,on_progress=self.progress.emit)
             else:
                 _, route = proxy_get(self.pipe, 'chatgpt.com', '/cdn-cgi/trace', self.port, owner=self)
                 result = {'route': route}
@@ -820,7 +824,7 @@ class AiProbeWorker(CancelableNetworkWorker):
     """Ask Mihomo to test one explicit AI leaf, bypassing routing rules."""
     result = Signal(bool, int)  # ok, latency_ms
 
-    def __init__(self, pipe, node, url=AI_PROBE_URL, attempts=1,
+    def __init__(self, pipe, node, url=NODE_DELAY_URL, attempts=1,
                  timeout=8000, parent=None):
         super().__init__(parent)
         self.pipe = pipe
@@ -2253,7 +2257,7 @@ class NetMonitorWidget(QWidget):
         # 灯光动画（约 22fps，占用可忽略）
         self.anim = QTimer(self)
         self.anim.timeout.connect(self._animate)
-        self.anim.start(45)
+        self.anim.start(90)
         # 探测定时
         self.probe_timer = QTimer(self)
         self.probe_timer.timeout.connect(self.start_probe)
@@ -2440,17 +2444,13 @@ class NetMonitorWidget(QWidget):
         self.lbl_node = QLabel("")
         self.lbl_node.setStyleSheet("color:#F6DE9A; font-size:13.5px; letter-spacing:0px;")
         self.lbl_node.setWordWrap(True)
-        self.lbl_split = QLabel("")
-        self.lbl_split.setStyleSheet("color:#FFFFFF; font-size:12.5px; letter-spacing:0px;")
-        self.lbl_split.setWordWrap(True)   # 长统计行自动换行，不撑宽窗口
         self.lbl_modes.setTextFormat(Qt.RichText)
-        for label in (self.lbl_node, self.lbl_split):
-            label.setTextFormat(Qt.PlainText)
+        self.lbl_node.setTextFormat(Qt.PlainText)
         row = QHBoxLayout()
         row.setSpacing(8)
         lbl_probe = QLabel("探测周期")
         lbl_probe.setStyleSheet("color:#FFFFFF; font-size:12.5px; letter-spacing:0px;")
-        lbl_probe.setToolTip("选择当前 AI 节点访问 ChatGPT 检测地址的自动探测周期；不控制 IP 质量检测频率。")
+        lbl_probe.setToolTip("选择当前节点访问 Cloudflare 204 的自动测速周期；不控制 IP 质量检测频率。")
         row.addWidget(lbl_probe, 0, Qt.AlignBottom)
         lbl_probe.setFixedHeight(28)
         lbl_probe.setAlignment(Qt.AlignVCenter)
@@ -2468,7 +2468,7 @@ class NetMonitorWidget(QWidget):
             lambda index:self._select_quality_mode(self.btn_ip_quality.itemData(index)))
         self.btn_ip_quality.manualTriggered.connect(self.on_ip_quality)
         self.btn_ip_quality.setToolTip('左侧：按当前模式手动检测 AI 实际出口\n右侧：选择协议并补查缺项，成功项复用；不切换主策略组')
-        self.btn_delay = QPushButton("测AI延迟")
+        self.btn_delay = QPushButton("测节点延迟")
         self.btn_delay.clicked.connect(self.on_delay)
         for control in (self.combo_probe, self.btn_ip_quality, self.btn_delay):
             control.setFixedSize(78, 28)
@@ -2482,7 +2482,6 @@ class NetMonitorWidget(QWidget):
         self.lbl_latency.setStyleSheet(f"color:{DIM}; font-size:13px; font-weight:600; letter-spacing:0px;")
         row.addWidget(self.btn_delay, 0, Qt.AlignBottom)
         bl.addWidget(self.lbl_modes); bl.addWidget(self.lbl_node)
-        bl.addWidget(self.lbl_split)
         quality_row = QGridLayout()
         self.quality_grid=quality_row
         quality_row.setHorizontalSpacing(8)
@@ -2494,30 +2493,25 @@ class NetMonitorWidget(QWidget):
         self.lbl_ippure.setStyleSheet('color:#FFFFFF; font-size:12.5px; font-weight:700; letter-spacing:0px;')
         quality_row.addWidget(self.lbl_ippure, 0, 0)
         bl.addLayout(quality_row)
-        self.lbl_cleanip = QLabel('CleanIP：—　风险：—')
+        self.lbl_cleanip = QLabel('CleanIP：—')
         self.lbl_cleanip.setTextFormat(Qt.RichText)
         self.lbl_cleanip.setStyleSheet('color:#FFFFFF; font-size:12.5px; font-weight:700; letter-spacing:0px;')
         self.ip_type_badges = TypeBadges()
         quality_row.addWidget(self.lbl_cleanip, 1, 0)
-        self.lbl_cleanrisk=QLabel('风险：—')
-        self.lbl_cleanrisk.setTextFormat(Qt.RichText)
+        self.risk_continuation=RiskContinuationLabel()
+        self.lbl_cleanrisk=RiskLabel(self.risk_continuation)
+        self.lbl_cleanrisk.set_full_text('风险：未取得')
         self.lbl_cleanrisk.setStyleSheet('color:#FFFFFF;font-size:12.5px;font-weight:700;letter-spacing:0px;')
-        quality_row.addWidget(self.lbl_cleanrisk, 1, 1)
-        risk_row = QHBoxLayout()
-        risk_row.setSpacing(8)
+        self.risk_continuation.setStyleSheet(self.lbl_cleanrisk.styleSheet())
+        quality_row.addWidget(self.lbl_cleanrisk, 2, 0, 1, 2)
         self.lbl_flclash = QLabel('')  # Reserved cell: preserve the existing grid layout.
         self.lbl_flclash.setTextFormat(Qt.RichText)
         self.lbl_flclash.setStyleSheet('color:#FFFFFF;font-size:12.5px;font-weight:700;letter-spacing:0px;')
         quality_row.addWidget(self.lbl_flclash,0,1)
-        self.lbl_risk_flags = ElidedLabel()
-        self.lbl_risk_flags.setStyleSheet('color:#FFFFFF;font-size:12.5px;font-weight:700;letter-spacing:0px;')
-        self.lbl_location = ElidedLabel()
-        self.lbl_location.setSizePolicy(QSizePolicy.Preferred,QSizePolicy.Fixed)
-        self.lbl_location.setAlignment(Qt.AlignRight|Qt.AlignVCenter)
+        self.lbl_location = LocationLabel()
         self.lbl_location.setStyleSheet(f'color:{theme.ACCENT};font-size:13px;font-weight:600;letter-spacing:0px;')
-        risk_row.addWidget(self.lbl_risk_flags, 1)
-        risk_row.addWidget(self.lbl_location, 0)
-        bl.addLayout(risk_row)
+        self.address_row=AddressPriorityRow(self.risk_continuation,self.lbl_location)
+        bl.addWidget(self.address_row)
         types_row = QHBoxLayout()
         types_row.setSpacing(8)
         types_row.addWidget(self.ip_type_badges, 1)
@@ -2536,6 +2530,7 @@ class NetMonitorWidget(QWidget):
         # 连接明细
         self.sec_label = QLabel("活跃连接（蓝=系统待确认 绿=直连 黄=代理 红=拦截 · 右列=真实路由）")
         self.sec_label.setStyleSheet(f"color:{DIM}; font-size:11px;")
+        self.sec_label.setTextFormat(Qt.RichText)
         self.sec_label.setWordWrap(True)   # 同上：不把窗口撑宽
         fl.addWidget(self.sec_label)
         scroll = QScrollArea()
@@ -2809,7 +2804,7 @@ class NetMonitorWidget(QWidget):
         self._probe_source = d.get("ai_source", "AI策略组")
         attempts = 2 if getattr(self, "_delay_btn_probe", False) else 1
         self.probe_worker = AiProbeWorker(
-            self.engine.pipe, node, url=AI_PROBE_URL, attempts=attempts,
+            self.engine.pipe, node, url=NODE_DELAY_URL, attempts=attempts,
         )
         self.probe_worker.result.connect(lambda ok, ms, key=target: self._probe_done(ok, ms, key))
         self.probe_worker.finished.connect(lambda w=self.probe_worker:self._probe_finished(w))
@@ -2835,7 +2830,7 @@ class NetMonitorWidget(QWidget):
         if not takeover or not current_target or started_target != current_target:
             self.probe_state = None
             if manual_delay:
-                self.btn_delay.setText("测AI延迟")
+                self.btn_delay.setText("测节点延迟")
                 self.btn_delay.setEnabled(True)
                 self._delay_result_key = ""
             if current_target and started_target != current_target:
@@ -2847,10 +2842,10 @@ class NetMonitorWidget(QWidget):
         self.light_node.set_state("ok" if ok else "bad")
         group = getattr(self, "_probe_group", "AI服务")
         node = getattr(self, "_probe_node", "?")
-        tip = (f"AI节点状态: {'正常' if ok else '不通'}\n"
+        tip = (f"节点测速: {'成功' if ok else '失败'}\n"
                f"锁定目标: {group} → {node}\n"
                f"来源: {getattr(self, '_probe_source', 'AI策略组')}\n"
-               f"ChatGPT 探测: {str(ms) + 'ms' if ok else '失败或超时'}\n"
+               f"Cloudflare 204 延迟: {str(ms) + 'ms' if ok else '失败或超时'}\n"
                "路径: Mihomo 指定叶子节点（未经过订阅分流规则）")
         self.light_node.setToolTip(tip)
         self._sync_node_lights()
@@ -2867,7 +2862,7 @@ class NetMonitorWidget(QWidget):
             delay_ms = 5000 * self._probe_retry if self._probe_retry <= 3 else 30000
             self.probe_retry_timer.start(delay_ms)
             if prev is True:
-                self.tray.showMessage("NetMonitor", "⚠ 当前节点的 AI 目标探测失败；不代表节点所有网站都不可用", QSystemTrayIcon.Warning, 6000)
+                self.tray.showMessage("NetMonitor", "⚠ 当前节点的 Cloudflare 204 延迟测试失败或超时", QSystemTrayIcon.Warning, 6000)
             self._node_bad = True
         else:
             self._probe_retry = 0
@@ -2889,7 +2884,7 @@ class NetMonitorWidget(QWidget):
         self.lbl_latency.setStyleSheet(f"color:{color}; font-size:13px; font-weight:600; letter-spacing:0px;")
         stamp = time.strftime("%H:%M:%S") if ok is not None else "未测"
         _tip_set(self.lbl_latency, f"{detail}\n更新时间: {stamp}\n"
-                 "当前节点访问 ChatGPT 的 HTTP 探测耗时（非 ICMP ping）。\n"
+                 "当前节点访问 Cloudflare 204 的 HTTP 探测耗时（非 ICMP ping）。\n"
                  "≤200ms 绿；201–500ms 黄；>500ms 或失败 红。\n"
                  "红色高延迟不等于节点失效；可达也不代表账号/地区解锁。")
 
@@ -2997,7 +2992,7 @@ class NetMonitorWidget(QWidget):
         self.drag_pos = None
         # 松手恢复刷新与动画，并立即补一次刷新
         self.timer.start(1000)
-        self.anim.start(45)
+        self.anim.start(90)
         QTimer.singleShot(0, self.refresh)
         if self.mode != "full":
             # 单击迷你条 = 固定/取消固定展开
@@ -3132,7 +3127,7 @@ class NetMonitorWidget(QWidget):
     def _animate(self):
         if not self.isVisible():
             return
-        phase = time.monotonic() * 3.25
+        phase = time.monotonic() * (math.tau / 4.0)
         for d in (self.light_sw, self.light_take, self.light_node,
                   self.mini_v_light, self.mini_h_light):
             d.phase = phase
@@ -3171,7 +3166,7 @@ class NetMonitorWidget(QWidget):
             return
         d = getattr(self, "_last_data", {})
         if self.probe_worker and self.probe_worker.isRunning():
-            self._show_toast("AI 探测正在进行，结果会显示在按钮上方")
+            self._show_toast("节点测速正在进行，结果会显示在按钮上方")
             return
         self._delay_btn_probe = True
         self._delay_pending_key = proxy_health_key(d)
@@ -3179,7 +3174,7 @@ class NetMonitorWidget(QWidget):
 
     def _show_delay_result(self, text, target_key):
         self._delay_result_key = target_key
-        self.btn_delay.setText("测AI延迟")
+        self.btn_delay.setText("测节点延迟")
         self.btn_delay.setEnabled(True)
         QTimer.singleShot(8000, lambda expected=text, key=target_key:
                           self._reset_delay_result(expected, key))
@@ -3187,7 +3182,7 @@ class NetMonitorWidget(QWidget):
     def _reset_delay_result(self, expected_text, target_key):
         if (self.btn_delay.text() == expected_text
                 and getattr(self, "_delay_result_key", "") == target_key):
-            self.btn_delay.setText("测AI延迟")
+            self.btn_delay.setText("测节点延迟")
             self._delay_result_key = ""
 
     def _select_quality_mode(self,mode):
@@ -3218,18 +3213,29 @@ class NetMonitorWidget(QWidget):
         retry=self.quality_retry.due(key)
         if not self.quality_cache.begin(key, manual or retry):
             return False
-        if retry:self.quality_retry.consume(key)
+        cache=self.quality_evidence.query_snapshot(key)
+        if retry:cache['cleanip_barrier']=self.quality_retry.consume(key)
         family=int(d['quality_mode']) if d.get('quality_mode') in ('4','6') else None
         self.quality_worker = IPQualityWorker(self.engine.pipe, node=d['ai_node'], parent=self, family=family,
-            cache=self.quality_evidence.query_snapshot(key), force=manual and not fill_missing)
+            cache=cache, force=manual and not fill_missing)
         self.quality_worker.done.connect(lambda result, k=key, m=manual: self._quality_done(k, result, m))
+        self.quality_worker.progress.connect(self._quality_progress)
         self.quality_worker.finished.connect(lambda w=self.quality_worker:self._network_worker_finished('quality_worker',w))
         LOG.info('IP quality started trigger=%s mode=%s', 'manual' if manual else 'automatic', d.get('quality_mode','auto'))
         self.quality_worker.start()
         self._sync_detection_buttons()
         return True
 
+    def _quality_progress(self,result):
+        d=getattr(self,'_last_data',{})
+        if (not self._shutting_down and self.sender() is self.quality_worker
+                and not self.quality_worker.isInterruptionRequested()
+                and self.quality_cache.pending==quality_key(d)):
+            self._quality_preview=(quality_key(d),result)
+            self._render_quality(d)
+
     def _quality_done(self, key, result, manual=False):
+        self._quality_preview=None
         self.quality_cache.finish(key, result)
         self.quality_evidence.record(key,result)
         tracker=getattr(self,'quality_retry',None)
@@ -3240,12 +3246,23 @@ class NetMonitorWidget(QWidget):
             LOG.warning('IP quality incomplete errors=%s', result['errors'])
         else:
             LOG.info('IP quality complete sources=%s', ','.join(k for k in ('ippure','cleanip') if result.get(k)))
+        discovery=result.get('discovery',{})
+        if not result.get('cancelled') and discovery.get('errors'):
+            LOG.info('IP address discovery node=%s families=%s errors=%s fallback=%s',
+                     result.get('node'),list(discovery.get('ips',{})),discovery['errors'],result.get('fallback_errors',{}))
         if not self._shutting_down:
             current=getattr(self, '_last_data', {})
             self._render_quality(current)
             if manual and key==quality_key(current) and not result.get('cancelled'):
                 self._last_quality_feedback=(key,quality_feedback(result))
                 self._show_toast(self._last_quality_feedback[1],6500)
+
+            if not result.get('cancelled') and key==quality_key(current) and not getattr(self,'_api_score_notified',False):
+                reports=[r['data'] for r in result.get('observations',[]) if r.get('source')=='cleanip']
+                if any(r.get('risk') is not None and (r.get('risk_details') or {}).get('scope')=='api_summary'
+                       for r in reports+[result.get('cleanip') or {}]):
+                    self._api_score_notified=True
+                    self._show_toast('CleanIP API 已返回独立风险分，可恢复风险分显示。',8000)
 
     def _network_worker_finished(self, attribute, worker):
         if getattr(self, attribute, None) is worker:setattr(self, attribute, None)
@@ -3254,7 +3271,7 @@ class NetMonitorWidget(QWidget):
 
     def _sync_detection_buttons(self):
         if self._shutting_down:return
-        for button, worker, text in ((self.btn_delay,self.probe_worker,'测AI延迟'),
+        for button, worker, text in ((self.btn_delay,self.probe_worker,'测节点延迟'),
                                      (self.btn_ip_quality,self.quality_worker,'IP质量')):
             busy=bool(worker and worker.isRunning())
             _lbl_set(button,'检测中…' if busy else text)
@@ -3305,26 +3322,31 @@ class NetMonitorWidget(QWidget):
     def _render_quality(self, d):
         key = quality_key(d)
         result = self.quality_cache.results.get(key) if key else None
-        from quality_evidence import risk_clean,family_label
-        result=self.quality_evidence.view(key,result)
-        _lbl_set(self.lbl_flclash,'双IP节点' if (result or {}).get('dual_stack') else '')
-        _tip_set(self.lbl_flclash,'同一订阅节点已实际观察到IPv4及IPv6出口；不代表全部地址均已检测。')
+        from quality_evidence import family_label
+        preview=getattr(self,'_quality_preview',None)
+        if preview and preview[0]==key and self.quality_cache.pending==key:
+            result=preview[1]
+        if result:
+            # Only corroborate observations for the IPs in this result.
+            addresses=set(result.get('observed_ips',[]))
+            if result.get('mode') in ('4','6'):
+                addresses={ip for ip in addresses if (':' in ip)==(result['mode']=='6')}
+            records=[r for r in result.get('observations',[]) if r['data'].get('ip') in addresses]
+            result=dict(result,node_evidence=records)
+        families=((result or {}).get('discovery') or {}).get('ips',{})
+        _lbl_set(self.lbl_flclash,'双IP节点' if '4' in families and '6' in families else '')
         self.ip_type_badges.render(result or {})
-        flags_detail = ''
-        clean=risk_clean(result)
-        flags,clean_detail=risk_display(clean)
-        flags_detail='完整标记：'+flags+'\n'+clean_detail
-        if (result or {}).get('errors',{}).get('cleanip_details'):
-            flags_detail+='\n明细读取失败：'+result['errors']['cleanip_details']
-        from cleanip_details import risk_colored_parts
-        self.lbl_risk_flags.set_colored_parts(risk_colored_parts(clean))
-        _tip_set(self.lbl_risk_flags,flags_detail)
         location, location_tip = location_display(result or {})
         self.lbl_location.set_full_text(location)
-        self._fit_location()
+        available=self.proxy_box.width()-20
+        natural_left=max(self.lbl_ippure.sizeHint().width(),self.lbl_cleanip.sizeHint().width())
+        old_right=max(natural_left+16,(available-16)*.6+16)
+        self.quality_grid.setColumnMinimumWidth(0,round((natural_left+old_right)/2-8))
         _tip_set(self.lbl_location,location_tip)
         pending = bool(key and self.quality_cache.pending==key)
-        _lbl_set(self.lbl_cleanrisk,'风险：—')
+        flags,source_tip=risk_line(result,pending)
+        self.lbl_cleanrisk.set_full_text('风险：'+flags)
+        for line in (self.lbl_cleanrisk,self.risk_continuation):_tip_set(line,source_tip or 'CleanIP：'+flags)
         if not key:
             state = '直连 · 不检测' if d.get('ai_target_state')=='direct' else '等待 AI 代理出口'
             _lbl_set(self.lbl_ippure, 'IPPure：'+state)
@@ -3337,9 +3359,6 @@ class NetMonitorWidget(QWidget):
             _lbl_set(self.lbl_cleanip, 'CleanIP：检测中…' if pending else 'CleanIP：—')
             return
         errors=result.get('refresh_errors') or result.get('errors',{})
-        if errors:
-            prefix='刷新失败 · 标记：' if result.get('refresh_errors') else '检测未完成 · 标记：'
-            self.lbl_risk_flags.set_colored_parts(risk_colored_parts(risk_clean(result),prefix))
         mismatches=result.get('protocol_mismatches') or {}
         pure=result.get('ippure')
         clean=result.get('cleanip')
@@ -3354,10 +3373,6 @@ class NetMonitorWidget(QWidget):
             _lbl_set(self.lbl_cleanip,
                 f'CleanIP：<span style="color:{clean_color(clean["score"])};font-weight:700">{clean["score"]:g} {html.escape(clean["grade"])}</span>'
                 f' /100 <small>{family_label(clean)}</small>')
-            if clean.get('risk') is None:
-                _lbl_set(self.lbl_cleanrisk,'风险：未提供')
-            else:
-                _lbl_set(self.lbl_cleanrisk,f'风险：<span style="color:{risk_color(clean["risk"])}">{clean["risk"]:g}</span> /100')
         else:
             _lbl_set(self.lbl_cleanip, 'CleanIP：暂不可用')
         # A cached score is visibly old if this website failed on the latest attempt.
@@ -3368,55 +3383,20 @@ class NetMonitorWidget(QWidget):
             elif not item and site in mismatches:
                 name='IPPure' if site=='ippure' else 'CleanIP'
                 _lbl_set(label,name+'：IPv'+str(mismatches[site]['requested'])+' 未取得')
-        tip = f"AI节点：{d.get('ai_node')}\n{d.get('ai_source','')}\n本次操作时间：{result.get('time','')}\n"
-        tip+='展示模式：'+('本次运行已检测结果，各网站分别展示较差项' if d.get('quality_mode','auto')=='auto' else 'IPv'+d['quality_mode']+'专项结果')+'\n'
-        tip+='类型与标记汇总本节点已发现的负面证据，可能来自另一协议或先前检测；不代表未检测出口干净。\n'
-        discovery=result.get('discovery') or {}
-        for version,address in discovery.get('ips',{}).items():tip+='自动识别 IPv'+version+'：'+address+'\n'
-        for version,error in discovery.get('errors',{}).items():tip+='IPv'+version+'暂未取得，未判定不支持：'+error+'\n'
-        tip+='评分按已核实的具体IP查询；查询请求本身的协议不等于被查询IP的协议。\n'
-        tip += '本次启动按订阅/节点缓存；切回不会自动重测。手动点击可更新。\nIPPure/风险分越低越好；CleanIP 纯净度越高越好。第三方评分仅供参考。'
-        if pure: tip += '\nIPPure 出口 IP：'+pure['ip']
-        if clean: tip += '\nCleanIP 出口 IP：'+clean['ip']+'\n完整标记：'+clean['flags']
-        if clean and clean.get('coverage_note'):
-            tip+='\n'+clean['query_method']+'\n'+clean['coverage_note']+'\n'+clean_detail
-            from cleanip_mcp import evidence_text
-            evidence=evidence_text(clean)
-            if evidence:tip+='\n'+evidence
-        if result.get('ip_mismatch'):tip += '\n两站为同节点不同出口；评分各自展示，类型与地区按节点汇总。'
-        if d.get('other_ai_exits'):tip += '\n存在其他 AI 出口，此处优先跟随 ChatGPT 实际路径。'
-        if result.get('ippure_retry'):tip += '\nIPPure IPv4补测：'+str(result['ippure_retry'])
-        for record in result.get('node_evidence',[]):
-            item=record['data'];tip+='\n已检测：'+record['source']+' '+item.get('ip','')+'；时间 '+item.get('_observed_at','')+'；分数 '+str(item.get('score','未提供'))
-        if pending:tip += '\n正在手动刷新，当前为上次结果。'
-        for label,error in errors.items():tip += '\n'+label+'：'+error
-        if result.get('refresh_errors'):
-            tip+='\n最近刷新失败，保留上次成功结果（不是本次新检测值）：'+str(result.get('refresh_time',''))
-            for label,error in result['refresh_errors'].items():tip+='\n'+label+'：'+error
-            self.lbl_risk_flags.set_colored_parts(risk_colored_parts(risk_clean(result),'刷新失败 · 标记：'))
-            self.lbl_risk_flags.setToolTip('完整标记：'+flags+'\n'+tip)
-        if errors:
-            tip+='\n本次检测未完整成功；“旧”表示保留的先前证据，并非本次新查询成功。'
-            _tip_set(self.lbl_risk_flags,'完整标记：'+flags+'\n'+tip)
-        for label in (self.lbl_ippure,self.lbl_cleanip,self.lbl_cleanrisk):_tip_set(label,tip)
-
-    def _fit_location(self):
-        # Keep the right edge aligned with latency; allocate longer addresses
-        # leftwards while leaving room for the Fl grade and elided risk flags.
-        natural=self.lbl_location.fontMetrics().horizontalAdvance(self.lbl_location.full_text)+2
-        available=self.lbl_location.parentWidget().width()-20
-        # Halve the visible whitespace, not just the layout's spacing property:
-        # the former 3:2 stretch also left unused space in the left column.
-        natural_left=max(self.lbl_ippure.sizeHint().width(),self.lbl_cleanip.sizeHint().width())
-        old_right=max(natural_left+16,(available-16)*.6+16)
-        self.quality_grid.setColumnMinimumWidth(0,round((natural_left+old_right)/2-8))
-        width=min(natural,max(60,available-110))
-        self.lbl_location.setFixedWidth(width)
+        for site,label,description in (
+            ('ippure',self.lbl_ippure,'IPPure 风险系数越高，风险越高'),
+            ('cleanip',self.lbl_cleanip,'CleanIP 纯净度越低，风险越高'),
+        ):
+            item=result.get(site) or {}
+            parts=[description]
+            if item.get('ip'):parts.append('出口 IP：'+item['ip'])
+            if site in errors:parts.append(str(errors[site])[:180])
+            _tip_set(label,'\n'.join(parts))
 
     def _compact_empty_status(self):
         # Empty QLabels still have a line-height in Qt; explicitly remove them
         # from the layout instead of leaving invisible rows above the scores.
-        for label in (self.lbl_node, self.lbl_split, self.lbl_rules):
+        for label in (self.lbl_node, self.lbl_rules):
             label.setVisible(bool(label.text().strip()))
 
     # ---------- 刷新 ----------
@@ -3521,7 +3501,7 @@ class NetMonitorWidget(QWidget):
             self._delay_btn_probe = False
             self._delay_pending_key = ""
             self._delay_result_key = ""
-            self.btn_delay.setText("测AI延迟")
+            self.btn_delay.setText("测节点延迟")
             self.btn_delay.setEnabled(True)
         self.light_take.set_state("ok" if effective_take else ("warn" if sw_gui and d.get("proxy_running") is not False else "off"))
         ways = []
@@ -3623,8 +3603,7 @@ class NetMonitorWidget(QWidget):
                     node_label, _shown_exit = format_node_status(d)
                     _lbl_set(self.lbl_node, node_label)
                     _tip_set(self.lbl_node, node_status_tooltip(d))
-                    _lbl_set(self.lbl_split,
-                             f"直连 {d['n_direct']} · 代理 {d['n_proxy']} · 拦截 {d['n_reject']}")
+                    split_text=f"直连 {d['n_direct']} · 代理 {d['n_proxy']} · 拦截 {d['n_reject']}"
                 else:
                     # 通用模式：无内核 API（如 FlClash 未开放接口）
                     _lbl_set(self.lbl_modes, mode_rich_text(d) + "（接口重连中）")
@@ -3636,11 +3615,11 @@ class NetMonitorWidget(QWidget):
                     else:
                         _lbl_set(self.lbl_node, "节点: 由代理软件内部管理（未开放接口）")
                     if d.get("proxy_stats_unknown"):
-                        _lbl_set(self.lbl_split, "代理统计待确认（TUN 流量含直连，不计作节点流量）")
+                        split_text="代理统计待确认（TUN 流量含直连，不计作节点流量）"
                     elif d.get("proxy_total_estimated") and d.get("proxy_total", 0) > 0:
-                        _lbl_set(self.lbl_split, "代理统计: 系统代理相关进程总量（估算）")
+                        split_text="代理统计: 系统代理相关进程总量（估算）"
                     else:
-                        _lbl_set(self.lbl_split, "代理流量: 暂无可确认的节点流量（系统行保持蓝色）")
+                        split_text="代理流量: 暂无可确认的节点流量（系统行保持蓝色）"
                     self.btn_delay.setEnabled(True)   # 通用模式：经代理通道实测延迟
                     self.btn_ip_quality.setEnabled(True)
                 if d["rule_top"]:
@@ -3658,7 +3637,7 @@ class NetMonitorWidget(QWidget):
                 else:
                     _lbl_set(self.lbl_modes, "代理软件未运行（仅显示全局网速与系统连接）")
                 _lbl_set(self.lbl_node, "")
-                _lbl_set(self.lbl_split, "")
+                split_text=""
                 _lbl_set(self.lbl_rules, "")
                 # 无代理也保持按钮可点，统一以面板内半透明提示反馈，不再弹阻塞对话框。
                 self.btn_delay.setEnabled(True)
@@ -3690,6 +3669,11 @@ class NetMonitorWidget(QWidget):
                         self._freeze_list_mode = None
                 if self.freeze_conns:
                     section += "　⏸ 已固定（点击连接区恢复）"
+                section=html.escape(section)
+                if split_text:
+                    stats=html.escape(split_text)
+                    if d.get('api_on'):stats=stats.replace(' ','&nbsp;')
+                    section+='　<span style="color:#FFFFFF">'+stats+'</span>'
                 _lbl_set(self.sec_label, section)
                 _tip_set(self.sec_label, d.get("traffic_status_text", ""))
                 if not self.freeze_conns:
@@ -3736,7 +3720,7 @@ def selftest():
         ai_delay = None
         if d.get("api_on") and proxy_action_node(d):
             ai_delay = eng.pipe.node_delay(
-                proxy_action_node(d), url=AI_PROBE_URL, timeout=8000,
+                proxy_action_node(d), url=NODE_DELAY_URL, timeout=8000,
             )
         payload = {
             "sw_on": d["sw_on"], "api_on": d.get("api_on"),
@@ -3751,7 +3735,7 @@ def selftest():
             "ai_group_type": d.get("ai_group_type"),
             "ai_source": d.get("ai_source"),
             "ai_probe_key": proxy_health_key(d),
-            "ai_probe_url": AI_PROBE_URL,
+            "ai_probe_url": NODE_DELAY_URL,
             "ai_delay_ms": ai_delay,
             "groups": d["groups"],
             "proxy_up_Bs": round(d["proxy_up"], 1),

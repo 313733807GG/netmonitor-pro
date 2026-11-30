@@ -9,18 +9,86 @@ LABELS = frozenset(('代理','住宅代理','VPN','Tor','中继','匿名出口',
     'C&C','恶意软件','黑名单','失陷设备','DNSBL','近期举报','多人举报',
     '已知攻击者','本地威胁','登录攻击','注册攻击','机房 IP','机房IP',
     '风险标记','反诈分','外部名单','本站黑名单','DDoS 节点','邮件直投策略',
-    '近 90 天举报','举报置信分','账号攻击','攻击情报','RPKI 授权'))
+    'IP 名单','网段名单','其他滥用','其他标记','垃圾内容','代理端口','近 90 天举报','举报置信分','账号攻击','攻击情报','RPKI 授权'))
 EMPTY = frozenset(('', '—', '-', '未检出', '无', 'none', 'None'))
+
+def negative_labels(clean):
+    """Short findings for one verified address; keep counts with their source."""
+    report=clean.get('risk_details') or {}
+    labels=[]
+    for item in report.get('items',[]):
+        if item.get('status') not in ('hit','conflict'):
+            continue
+        label=item['label']
+        visible=item.get('face_value','').strip()
+        if re.fullmatch(r'\d+(?:[.,]\d+)?\s*(?:份|条|分|%)?',visible):
+            label+=' '+visible
+        if item['status']=='conflict':
+            label+='（待核实）'
+        labels.append(label)
+    summary=clean.get('flags','')
+    if not report and summary and summary not in EMPTY and summary not in ('标记未提供','明细未取得'):
+        labels.extend(x.strip() for x in re.split('[、，,；;]',summary) if x.strip())
+    labels=list(dict.fromkeys(labels))
+    labels.sort(key=lambda x:0 if x=='滥用' or x.startswith('举报') else 1)
+    verified=any(x.get('status')=='clear' for x in report.get('items',[])) or summary in ('未检出','无')
+    return labels or ['未检出' if verified else '未取得']
+
+def risk_line(result, pending=False):
+    if not result or result.get('refresh_errors'):
+        return ('检测中' if pending else '未取得'), ''
+    addresses=set(result.get('observed_ips') or ())
+    selected=result.get('mode','auto')
+    if selected in ('4','6'):
+        addresses={ip for ip in addresses if (':' in ip)==(selected=='6')}
+    reports={}
+    pure_labels={}
+    def note_pure(item):
+        labels=[]
+        if item.get('broadcast') is True:labels.append('广播 IP')
+        if item.get('residential') is False:labels.append('非住宅 IP')
+        if labels:pure_labels[item['ip']]=labels
+    for row in result.get('observations',[]):
+        item=row.get('data') or {}
+        if row.get('source')=='cleanip' and item.get('ip') in addresses:
+            reports[item['ip']]=item
+        if row.get('source')=='ippure' and item.get('ip') in addresses:
+            note_pure(item)
+    pure=result.get('ippure') or {}
+    if pure.get('ip') and (not addresses or pure['ip'] in addresses):note_pure(pure)
+    clean=result.get('cleanip') or {}
+    if clean.get('ip') and (not addresses or clean['ip'] in addresses):
+        reports[clean['ip']]=clean
+    hits=[]
+    lines=[]
+    unknown=bool(addresses-reports.keys())
+    for ip,report in reports.items():
+        labels=negative_labels(report)
+        lines.append('CleanIP '+ip+'：'+'、'.join(labels))
+        unknown |= '未取得' in labels or bool(report.get('details_error'))
+        hits.extend(label for label in labels if label not in ('未取得','未检出'))
+    for ip,labels in pure_labels.items():
+        hits.extend(labels)
+        lines.append('IPPure '+ip+'：'+'、'.join(labels))
+    if not reports:
+        state='检测中' if pending else '未取得'
+        if hits:state='、'.join(dict.fromkeys(hits))+' · CleanIP '+state
+        return state,'\n'.join(lines)
+    if (result.get('errors') or {}).get('cleanip'):unknown=True
+    text='、'.join(dict.fromkeys(hits))
+    if unknown:
+        text=(text+' · 部分未取得') if text else '未完整取得'
+    return text or '未检出','\n'.join(lines)
 
 class ReportParser(HTMLParser):
     def __init__(self):
         super().__init__(convert_charrefs=True)
-        self.depth=0;self.chip=None;self.label_depth=None
+        self.depth=0;self.chip=None;self.label_depth=None;self.value_depth=None
         self.items=[];self.nuxt=False;self.data=[]
     def handle_starttag(self,tag,attrs):
         attrs=dict(attrs)
         if tag=='script' and attrs.get('id')=='__NUXT_DATA__':self.nuxt=True
-        if tag not in ('span','button'):return
+        if tag not in ('span','button','b','strong','small'):return
         self.depth+=1
         classes=set(attrs.get('class','').split())
         if 'risk-chip' in classes or 'risk-chip-identity' in classes:
@@ -28,13 +96,19 @@ class ReportParser(HTMLParser):
             status=next((s for s in ('hit','clear','unknown','conflict') if 'risk-chip--'+s in classes),None)
             if 'risk-chip-identity' in classes:status='identity'
             self.chip={'depth':self.depth,'status':status,'label':'','detail':(attrs.get('title') or attrs.get('aria-label') or '')[:1500]}
+        elif self.chip is not None and 'risk-chip__value' in classes:
+            self.value_depth=self.depth
+            self.chip['face_value']=''
         elif self.chip is not None and classes & {'risk-chip__label','ip-identity-badge__label'}:self.label_depth=self.depth
     def handle_data(self,data):
         if self.nuxt:self.data.append(data)
-        if self.chip is not None and self.label_depth is not None:self.chip['label']+=data
+        if self.chip is not None:
+            if self.value_depth is not None:self.chip['face_value']+=data
+            elif self.label_depth is not None:self.chip['label']+=data
     def handle_endtag(self,tag):
         if tag=='script':self.nuxt=False
-        if tag not in ('span','button'):return
+        if tag not in ('span','button','b','strong','small'):return
+        if self.value_depth==self.depth:self.value_depth=None
         if self.label_depth==self.depth:self.label_depth=None
         if self.chip is not None and self.chip['depth']==self.depth:
             self.chip['label']=self.chip['label'].strip()

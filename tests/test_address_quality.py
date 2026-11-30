@@ -76,7 +76,11 @@ class AddressTests(unittest.TestCase):
     def test_missing_requested_family_does_not_query_other_address(self):
         p,request,browser,calls,state=self.setup_case(True)
         with patch.object(a.q,'proxy_get',side_effect=request) as ctor:r=a.collect_quality(p,'N',family=6)
-        self.assertIn('request',r['errors']);self.assertEqual(len(calls),2);self.assertEqual(state['now'],'REJECT')
+        self.assertIn('request',r['errors'])
+        self.assertIn(('api6.ipify.org','/'),calls)
+        self.assertNotIn(('ipv4.icanhazip.com','/'),calls)
+        self.assertNotIn(('cleanip.io','/1.1.1.1'),calls)
+        self.assertEqual(state['now'],'REJECT')
     def test_public_interface_failure_keeps_cleanip_and_cleans_selector(self):
         p,request,browser,calls,state=self.setup_case()
         def get(pipe,host,path,*args,**kw):

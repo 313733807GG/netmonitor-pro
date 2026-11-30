@@ -7,7 +7,7 @@ os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
 
 from PySide6.QtWidgets import QApplication, QPushButton
 
-from app import NetMonitorWidget
+from app import AiProbeWorker, NetMonitorWidget
 from dropdown_controls import FixedLabelComboBox
 from monitoring_state import proxy_switch_state
 
@@ -16,6 +16,16 @@ class DetectionControlTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.app = QApplication.instance() or QApplication([])
+
+    def test_node_delay_uses_cloudflare_for_single_and_repeated_checks(self):
+        for attempts in (1, 2):
+            pipe = Mock()
+            pipe.node_delay.return_value = 100
+            worker = AiProbeWorker(pipe, "node", attempts=attempts)
+            worker.run()
+            self.assertEqual(pipe.node_delay.call_count, attempts)
+            for call in pipe.node_delay.call_args_list:
+                self.assertEqual(call.kwargs["url"], "http://cp.cloudflare.com/generate_204")
 
     def test_quality_button_busy_text_round_trip(self):
         quality = FixedLabelComboBox('IP质量')

@@ -23,11 +23,11 @@ def parse_ippure_page(text,expected):
         if not match or not 0<=float(match[1])<=100:raise ValueError('IPPure 网页分数未取得')
         value=float(match[1])
     location={};variants=[]
-    for source in ('MaxMind','IPInfo.io','DB-IP','IP2Location'):
-        try:parts=[x.strip() for x in after(source).split(',') if x.strip()]
+    for source in ('MaxMind','IPInfo.io','DB-IP','IP2Location','Bilibili'):
+        try:parts=[x.strip() for x in re.split('[,，]',after(source)) if x.strip()]
         except ValueError:continue
         if len(parts)>=2:
-            candidate={'country':parts[0],'region':parts[1],'city':parts[2] if len(parts)>2 else '', 'parts':parts[1:]}
+            candidate={'source':source,'country':parts[0],'region':parts[1],'city':parts[2] if len(parts)>2 else '', 'parts':parts[1:]}
             if not location:location=dict(candidate)
             variants.append(candidate)
     location['alternatives']=variants
@@ -54,7 +54,7 @@ def parse_cleanip_page(body,expected):
     result={'ip':expected,'score':value,'risk':risk_value,'grade':str(purity.get('grade') or ''),
             'flags':'未检出','ip_type':labels.get(label,label),
             'native_type':'原生 IP' if native is True else ('广播 IP' if native is False else '归属待确认'),
-            'location':{k:str(geo.get(k) or '') for k in ('country','region','city')},
+            'location':{k:str(geo.get(k) or '') for k in ('country','region','city','district','country_en','region_en','city_en','district_en')},
             'query_method':'网页指定IP查询','query_url':'https://cleanip.io/'+expected}
     variants=[]
     if 'geo_sources' in report:

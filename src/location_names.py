@@ -1,4 +1,5 @@
 """Evidence-based hierarchy comparison and deterministic Chinese place names."""
+import ipaddress
 import re
 
 ALIASES={
@@ -18,7 +19,7 @@ ALIASES={
  'california':'加利福尼亚州','washington':'华盛顿州','texas':'得克萨斯州','new york':'纽约','virginia':'弗吉尼亚州',
  'new jersey':'新泽西州','oregon':'俄勒冈州','illinois':'伊利诺伊州','florida':'佛罗里达州','georgia':'佐治亚州',
  'arizona':'亚利桑那州','nevada':'内华达州','massachusetts':'马萨诸塞州','colorado':'科罗拉多州','ohio':'俄亥俄州',
- 'los angeles':'洛杉矶','san jose':'圣何塞','san francisco':'旧金山','san diego':'圣迭戈','seattle':'西雅图',
+ 'los angeles':'洛杉矶','la puente':'拉蓬特','west covina':'西科维纳','san jose':'圣何塞','san francisco':'旧金山','san diego':'圣迭戈','seattle':'西雅图',
  'new york city':'纽约','chicago':'芝加哥','dallas':'达拉斯','houston':'休斯敦','miami':'迈阿密','atlanta':'亚特兰大',
  'phoenix':'凤凰城','las vegas':'拉斯维加斯','boston':'波士顿','denver':'丹佛','portland':'波特兰','ashburn':'阿什本',
  'london':'伦敦','manchester':'曼彻斯特','paris':'巴黎','frankfurt':'法兰克福','berlin':'柏林','amsterdam':'阿姆斯特丹',
@@ -60,25 +61,24 @@ def subsequence(a,b):
     return all(any(equivalent(x,y) for y in it) for x in a)
 
 def display(location):
-    chain=path(location);country=zh(location.get('country',''))
-    if chain and country and chain[0]==country and country not in SPECIAL:chain=chain[1:]
-    return chain[:2]
+    return path(location)
+
+def levels(loc):
+    result={k:zh(loc.get(k,''),k) for k in ('country','region','city','district')}
+    if result['country']=='中国' and result['region'] in SPECIAL:result['country']=result['region'];result['region']=''
+    if result['region']==result['country']:result['region']=''
+    parts=loc.get('parts') or []
+    if len(parts)>=2:result['region'],result['city']=zh(parts[0]),zh(parts[1])
+    elif parts:
+        value=zh(parts[0])
+        if value.endswith(('县','省','州')):result['region']=value
+        elif value.endswith('市') or value in ('东京','大阪','九龙','新界'):result['city']=value
+    return result
 
 def comparison(a,b):
     pa,pb=path(a),path(b)
     candidates=[pa,pb]+[path(x) for loc in (a,b) for x in loc.get('alternatives',[]) if isinstance(x,dict)]
     if any(subsequence(pa,c) and subsequence(pb,c) for c in candidates):return 'same'
-    def levels(loc):
-        result={k:zh(loc.get(k,''),k) for k in ('country','region','city','district')}
-        if result['country']=='中国' and result['region'] in SPECIAL:result['country']=result['region'];result['region']=''
-        if result['region']==result['country']:result['region']=''
-        parts=loc.get('parts') or []
-        if len(parts)>=2:result['region'],result['city']=zh(parts[0]),zh(parts[1])
-        elif parts:
-            value=zh(parts[0])
-            if value.endswith(('县','省','州')):result['region']=value
-            elif value.endswith('市') or value in ('东京','大阪','九龙','新界'):result['city']=value
-        return result
     aa,bb=levels(a),levels(b)
     if any(aa[k] and bb[k] and not equivalent(aa[k],bb[k]) for k in aa):return 'different'
     # Unlabelled paths can omit intermediate levels. Only infer a deep
@@ -93,21 +93,181 @@ def comparison(a,b):
             if left.endswith(suffix) and right.endswith(suffix):return 'different'
     return 'incomplete'
 
+def city_scope(location):
+    out={'country':location.get('country','')}
+    if 'parts' in location:out['parts']=(location.get('parts') or [])[:2]
+    else:
+        for key in ('region','city'):out[key]=location.get(key,'')
+    alternatives=location.get('alternatives') or []
+    if alternatives:out['alternatives']=[city_scope(row) for row in alternatives if isinstance(row,dict)]
+    return out
+
+
+def clean_labels(row, clean):
+    """Use this report's bilingual pairs only at their own geographic level."""
+    row=dict(row)
+    for key in ('country','region','city'):
+        english=clean.get(key+'_en')
+        local=clean.get(key)
+        if english and local and str(row.get(key,'')).casefold()==english.casefold():
+            row[key]=local
+            if row.get('parts') and key!='country':
+                index=0 if key=='region' else 1
+                parts=list(row['parts'])
+                if index<len(parts) and str(parts[index]).casefold()==english.casefold():
+                    parts[index]=local
+                    row['parts']=parts
+    return row
+
+# Small, reviewed containment table. County names are not globally unique.
+# Sources: Orange County and LA County city directories, LA County Planning
+# (Hacienda Heights), Changhua County township directory.
+CALIFORNIA_COUNTIES={
+    '洛杉矶县': {'洛杉矶','埃尔塞贡多','拉蓬特','西科维纳','哈仙达岗'},
+    '橙县': {'尔湾','兰乔圣玛格丽塔'},
+}
+PLACE_NAMES={
+    'irvine':'尔湾','rancho santa margarita':'兰乔圣玛格丽塔',
+    'el segundo':'埃尔塞贡多','hacienda heights':'哈仙达岗',
+    'orange county':'橙县','los angeles county':'洛杉矶县',
+    'huatan':'花坛乡','huatan township':'花坛乡','花壇鄉':'花坛乡',
+    'yuanlin city':'员林市','員林':'员林市','彰化縣':'彰化县',
+}
+
+def area_parts(loc):
+    from PySide6.QtCore import QLocale
+    lv=levels(loc)
+    country=lv['country']
+    code=loc.get('country_code') or loc.get('countryCode') or country
+    if len(code)==2 and code.isascii() and code.isalpha():
+        territory=QLocale.codeToTerritory(code.upper())
+        if territory!=QLocale.AnyTerritory:
+            country=zh(QLocale.territoryToString(territory),'country')
+    region,city=lv['region'],lv['city']
+    parts=loc.get('parts') or []
+    if len(parts)==1 and not region and not city:city=zh(parts[0],'city')
+    city=PLACE_NAMES.get(city.casefold(),city)
+    county=loc.get('county','')
+    inferred=''
+    if country=='美国':
+        district=loc.get('district','')
+        if not county and (district.lower().endswith(' county') or district.endswith('县')):
+            county=district
+        county=PLACE_NAMES.get(county.casefold(),county)
+        if region=='CA':region='加利福尼亚州'
+        if not region and county=='洛杉矶县':region='加利福尼亚州'
+        if region=='加利福尼亚州' and not county:
+            county=next((name for name,places in CALIFORNIA_COUNTIES.items() if city in places),'')
+            inferred=county
+    if country=='台湾':
+        county=county or region
+        region='台湾'
+        if not county and city in ('员林市','彰化市','花坛乡'):
+            county=inferred='彰化县'
+        if not county and city in ('台北市','新北市','桃园市','台中市','台南市','高雄市'):
+            county,city=city,''
+    elif country in SPECIAL:
+        county,region=region or county,country
+    return (country,region,county,city),inferred
+
+def render_verified_locations(sources):
+    """Compare only supplied rows on one IP. Keep unknown administrative levels empty."""
+    clean=next((loc for source,loc in sources if source=='CleanIP'),{})
+    entries=[]
+    notes=[]
+    for source,loc in sources:
+        area,inferred=area_parts(clean_labels(loc,clean))
+        if not any(area):continue
+        entries.append((source,area))
+        notes.append(source+'：'+' → '.join(dict.fromkeys(v for v in area if v))+
+                     ('（行政隶属补全：'+inferred+'）' if inferred else ''))
+    if not entries:return '地区未取得','没有当前 IP 的地址'
+    # At each level keep rows compatible with the selected parents. A missing
+    # field is not corroboration, and competing secondary rows do not vote.
+    active=entries[:]
+    chosen=[]
+    # Include parent identity: a county with the same name in another state
+    # is a different L3. Sources that only return a country have no L3 vote.
+    counties=[(source.split('/')[0],area[:3]) for source,area in entries if all(area[:3])]
+    conflict=any(s!=t and not all(equivalent(a,b) for a,b in zip(x,y))
+                 for i,(s,x) in enumerate(counties) for t,y in counties[i+1:])
+    shared_county=False
+    for n in range(4):
+        values=[(source,area[n]) for source,area in active if area[n]]
+        if not values:
+            chosen.append('')
+            continue
+        name,value=values[0]
+        differs=any(not equivalent(value,v) for _,v in values[1:])
+        confirms=len({source.split('/')[0] for source,_ in values})>=2 and not differs
+        if n==2:
+            qualified={s.split('/')[0] for s,area in active if all(area[:3])}
+            shared_county=confirms and len(qualified)>=2 and not conflict
+            conflict=conflict or (differs and len({s.split('/')[0] for s,_ in values})>1)
+        if n==3 and shared_county and not confirms:break
+        if differs and name!='CleanIP' and (n==3 or len({source.split('/')[0] for source,_ in values})==1):
+            break
+        chosen.append(value)
+        if n==3 and confirms:notes.append('地址验证通过：已取得的城市层级一致。')
+        if n>=2 and not confirms and clean and name!='CleanIP':notes.append('下级地名由 '+name+' 提供。')
+        active=[(source,area) for source,area in active if not area[n] or equivalent(area[n],value)]
+    if shared_county:notes.append('两项查询在第三级吻合。')
+    if conflict:notes.append('同一 IP 的第三级行政区不同。')
+    if len({source.split('/')[0] for source,_ in entries})==1:notes.append('单来源，未作跨服务印证。')
+    source,area=entries[0]
+    notes.append('来源：'+source+('（仅国家/地区）' if not any(area[1:]) else ''))
+    parts=list(dict.fromkeys(v for v in chosen[1:] if v))
+    if not parts:parts=[entries[0][1][0]] if entries[0][1][0] else []
+    if any(re.search('[A-Za-z]',v) for v in parts):notes.append('未翻译地名保留原文。')
+    return (' · '.join(parts) or '地区未取得')+('（分歧）' if conflict else ''),'\n'.join(notes)
+
 def location_display(result):
-    pure=result.get('ippure') or {};clean=result.get('cleanip') or {}
-    a,b=pure.get('location') or {},clean.get('location') or {}
-    pa,pb=display(a),display(b)
-    detail='IPPure：'+(' → '.join(path(a)) or '未提供')+'\nCleanIP：'+(' → '.join(path(b)) or '未提供')
-    if pure.get('ip') and clean.get('ip') and pure['ip']!=clean['ip'] and not (result.get('route_verified') is True and result.get('node')):
-        return '出口不一致',detail+'\n两站IP不同，未合并地址。'
-    if not pa and not pb:return '地区待确认',detail
-    chosen=pb or pa;suffix=''
-    if pa and pb:
-        status=comparison(a,b)
-        if status=='different':suffix='（分歧）';detail+='\n可比较的同级地区不同，按CleanIP显示。'
-        elif status=='same':detail+='\n两站同属已知地址层级，按CleanIP显示。'
-        else:detail+='\n层级信息不完整，暂无法直接比较；不据此判定分歧，按CleanIP显示。'
-    else:detail+='\n单来源结果，尚未双站印证。'
-    if any(re.search('[A-Za-z]',x) for x in chosen):detail+='\n部分地名暂无可靠中文对照，保留原文。'
-    if len(chosen)<2:detail+='\n仅有一级地区，没有猜补下级地址。'
-    return ' · '.join(chosen)+suffix,detail
+    allowed=list(dict.fromkeys(result.get('observed_ips') or []))
+    if not allowed:
+        allowed=list(((result.get('discovery') or {}).get('ips') or {}).values())
+    mode=result.get('mode')
+    def eligible(item):
+        ip=item.get('ip') or ''
+        if allowed and ip not in allowed:return False
+        if ip and mode in ('4','6'):
+            try:
+                if ipaddress.ip_address(ip).version!=int(mode):return False
+            except ValueError:return False
+        return True
+    records=[]
+    for row in list(result.get('node_evidence') or [])+list(result.get('observations') or []):
+        if not isinstance(row,dict) or row.get('source') not in ('ippure','cleanip','ipin'):continue
+        item=row.get('data') or {}
+        if isinstance(item,dict) and eligible(item):records.append((row['source'],item))
+    for source in ('ippure','cleanip','ipin'):
+        item=result.get(source) or {}
+        if isinstance(item,dict) and item and eligible(item):records.append((source,item))
+    def preferred(source):
+        top=result.get(source) or {}
+        if isinstance(top,dict) and top and eligible(top) and path(top.get('location') or {}):return top
+        items=[item for s,item in records if s==source and path(item.get('location') or {})]
+        for ip in allowed:
+            match=next((item for item in items if item.get('ip')==ip),None)
+            if match:return match
+        return items[0] if items else {}
+    priority=('cleanip','ippure','ipin')
+    reference=next((item for source in priority if (item:=preferred(source))),None)
+    if not reference:return '地区未取得','当前出口未提供地理记录。'
+    ip=reference.get('ip','')
+    sources=[]
+    for source,label in (('cleanip','CleanIP'),('ippure','IPPure'),('ipin','IPIN')):
+        item=next((item for s,item in reversed(records)
+                   if s==source and item.get('ip','')==ip and path(item.get('location') or {})),None)
+        if not item:continue
+        loc=item['location']
+        rows=[row for row in loc.get('alternatives',[]) if isinstance(row,dict) and path(row)] if source=='ippure' else []
+        if rows:
+            if path(loc) and not any(path(row)==path(loc) for row in rows):rows.insert(0,loc)
+            for row in rows:sources.append((label+'/'+str(row.get('source') or '接口'),row))
+        else:sources.append((label,loc))
+    text,tip=render_verified_locations(sources)
+    if pure_record:=next((item for s,item in records if s=='ippure' and item.get('ip','')==ip),{}):
+        if '公开出口接口' in pure_record.get('query_method',''):
+            tip+='\nIPPure 仅采用接口记录，网页其他来源未取得。'
+    if any(item.get('ip','')!=ip for _,item in records):tip+='\n两站 IP 不同，未跨 IP 拼接。'
+    return text,tip

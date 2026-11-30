@@ -40,6 +40,38 @@ class CandidateLabelTests(unittest.TestCase):
         self.assertEqual(cl.service_name('default.exp-tas.com'), '微软 · 实验配置')
         self.assertIn('最新微软Edge端点页', cl.label_basis({'host': 'default.exp-tas.com'}))
 
+    def test_20261111_confirmed_child_overrides_candidate_parent(self):
+        self.assertEqual(cl.service_name('badjs.weixinbridge.com'),
+                         '微信 · BadJS 错误监控')
+        self.assertFalse(cl.needs_review({'host': 'badjs.weixinbridge.com'}))
+        self.assertNotIn('待鉴定清单', cl.label_basis({'host': 'badjs.weixinbridge.com'}))
+        self.assertTrue(cl.needs_review({'host': 'cube.weixinbridge.com'}))
+        self.assertEqual(cl.service_name('cube.weixinbridge.com'), '微信 · 网页桥接')
+        self.assertTrue(cl.needs_review({'host': 'lf3-lv-buz.vlabstatic.com'}))
+        self.assertEqual(cl.service_name('other.kimi.site'), 'other.kimi.site')
+        self.assertEqual(cl.service_name('other.r2.cloudflarestorage.com'),
+                         'other.r2.cloudflarestorage.com')
+
+    def test_20261120_batch_boundaries(self):
+        for host in ('dns.google', 'servicewechat.com', 'api6.ipify.org',
+                     'cdn.ip2location.io', 'chatbot.sufe.pro'):
+            self.assertFalse(cl.needs_review({'host': host}), host)
+        self.assertTrue(cl.needs_review({'host': 'abc.v.smtcdns.com'}))
+        self.assertEqual(cl.service_name('abc.v.smtcdns.com'), '腾讯 · CDN 调度')
+        self.assertTrue(cl.needs_review({'host': 'lf3-mgsdk.dailygn.com'}))
+        self.assertEqual(cl.service_name('other.848999.xyz'), 'other.848999.xyz')
+        self.assertEqual(cl.service_name('other.workers.dev'), 'other.workers.dev')
+
+    def test_20261130_dns_suffix_and_hosting_boundaries(self):
+        host = 'p3-ad-sign.byteimg.com.mshome.net'
+        self.assertTrue(cl.needs_review({'host': host}))
+        self.assertEqual(cl.service_name(host), 'DNS 后缀补全 · 非原始目标')
+        self.assertIn('嵌入域名', cl.label_basis({'host': host}))
+        for known in ('my.ipin.io', 'api.amemv.com', 't.ssl.ak.tiles.virtualearth.net'):
+            self.assertFalse(cl.needs_review({'host': known}), known)
+        self.assertEqual(cl.service_name('other.oraclecloud.com'), 'other.oraclecloud.com')
+        self.assertEqual(cl.service_name('other.appspot.com'), 'other.appspot.com')
+
     def test_all_ip_candidates_require_full_context(self):
         for candidate in cl.IP_CANDIDATES:
             with self.subTest(candidate=candidate['host']):

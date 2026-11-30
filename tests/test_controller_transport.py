@@ -25,6 +25,16 @@ class ControllerTests(unittest.TestCase):
             path.write_text('external-controller: remote.example:9090\nsecret: private\n')
             self.assertEqual(config_endpoints([path]), [])
 
+    def test_connections_preserves_idle_snapshot_and_rejects_invalid_data(self):
+        pipe = MihomoPipe()
+        for response, expected in [
+            ({"connections": None, "uploadTotal": 12}, {"connections": [], "uploadTotal": 12}),
+            ({"connections": [{"id": "x"}]}, {"connections": [{"id": "x"}]}),
+            (None, {}), ({}, {}), ({"connections": "invalid"}, {"connections": "invalid"}),
+        ]:
+            with self.subTest(response=response), patch.object(pipe, "get", return_value=response):
+                self.assertEqual(pipe.connections(), expected)
+
     def test_missing_config_is_normal(self):
         self.assertEqual(config_endpoints([Path('missing-controller.yaml')]), [])
 

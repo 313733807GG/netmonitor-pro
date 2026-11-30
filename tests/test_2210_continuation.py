@@ -42,7 +42,7 @@ class Continuation2210(unittest.TestCase):
 
     def test_failed_cleanip_keeps_chinese_and_single_source_notice(self):
         text,tip=location_display({'ippure':{'location':{'country':'United States','region':'California','city':'Los Angeles'}},'errors':{'cleanip':'TLS timeout'}})
-        self.assertEqual(text,'加利福尼亚州 · 洛杉矶')
+        self.assertEqual(text,'加利福尼亚州 · 洛杉矶县 · 洛杉矶')
         self.assertIn('单来源',tip)
 
     def test_ippure_parser_preserves_arbitrary_depth(self):

@@ -1,8 +1,8 @@
 """Small locally drawn icons and source-aware IP badges, without emoji fonts."""
 import html
-from PySide6.QtCore import Qt, QTemporaryDir, QRectF, QUrl, QSize
+from PySide6.QtCore import Qt, QTemporaryDir, QRect, QRectF, QUrl, QSize
 from PySide6.QtGui import QPainter, QPixmap, QColor, QPen, QPainterPath
-from PySide6.QtWidgets import QLabel, QFrame, QHBoxLayout, QSizePolicy
+from PySide6.QtWidgets import QLabel, QFrame, QHBoxLayout, QSizePolicy, QWidget
 from ip_quality import type_badges
 import ui_theme as theme
 
@@ -122,6 +122,99 @@ class ElidedLabel(QLabel):
         if visible.endswith('…') and visible!=self.full_text:out.append('…')
         self.setText(''.join(out))
     def resizeEvent(self,event):super().resizeEvent(event);self._update_text()
+
+class RiskContinuationLabel(QLabel):
+    def __init__(self):
+        super().__init__('');self.tags=[];self.full_text=''
+        self.setTextFormat(Qt.PlainText);self.setAlignment(Qt.AlignLeft|Qt.AlignTop)
+        self.setSizePolicy(QSizePolicy.Ignored,QSizePolicy.Fixed);self.setFixedHeight(20)
+
+    def set_tags(self,tags):
+        self.tags=list(tags);self.full_text=' '.join(self.tags);self._update_text()
+        parent=self.parentWidget()
+        if parent is not None and hasattr(parent,'request_layout'):parent.request_layout()
+
+    def _update_text(self):
+        visible=[]
+        for tag in self.tags:
+            proposed=' '.join(visible+[tag])
+            if self.fontMetrics().horizontalAdvance(proposed)>max(0,self.width()-2):break
+            visible.append(tag)
+        self.setText(' '.join(visible))
+
+    def resizeEvent(self,event):
+        super().resizeEvent(event);self._update_text()
+
+
+class LocationLabel(QLabel):
+    def __init__(self):
+        super().__init__('');self.full_text=''
+        self.setTextFormat(Qt.PlainText);self.setWordWrap(True)
+        self.setAlignment(Qt.AlignRight|Qt.AlignTop)
+        self.setSizePolicy(QSizePolicy.Preferred,QSizePolicy.Preferred)
+        self.setMinimumHeight(20)
+
+    def set_full_text(self,text):
+        self.full_text=str(text);self.setText(self.full_text)
+        parent=self.parentWidget()
+        if parent is not None and hasattr(parent,'request_layout'):parent.request_layout()
+
+    def wrapped_height(self,width):
+        if width<=0:return 20
+        flags=Qt.TextWordWrap|Qt.TextWrapAnywhere|Qt.AlignRight|Qt.AlignTop
+        rect=self.fontMetrics().boundingRect(QRect(0,0,width,10000),flags,self.full_text)
+        return max(20,rect.height())
+
+
+class AddressPriorityRow(QWidget):
+    def __init__(self,risk,location,parent=None):
+        super().__init__(parent);self.risk=risk;self.location=location;self.spacing=8;self._arranging=False
+        risk.setParent(self);location.setParent(self);self.setFixedHeight(20)
+
+    def request_layout(self):
+        if not self._arranging:self._arrange()
+
+    def _arrange(self):
+        if self._arranging:return
+        self._arranging=True
+        try:
+            available=max(0,self.width());natural=self.location.fontMetrics().horizontalAdvance(self.location.full_text)
+            address_width=min(available,natural)
+            remaining=available-address_width
+            risk_width=max(0,remaining-self.spacing) if remaining>self.spacing else 0
+            if risk_width and self.risk.tags:
+                self.risk.setGeometry(0,0,risk_width,20);self.risk.show()
+            else:self.risk.hide()
+            height=self.location.wrapped_height(address_width)
+            self.location.setGeometry(available-address_width,0,address_width,height)
+            self.setFixedHeight(max(20,height))
+        finally:self._arranging=False
+
+    def resizeEvent(self,event):
+        super().resizeEvent(event);self._arrange()
+
+
+class RiskLabel(ElidedLabel):
+    """Fill the score-width risk row, then flow remaining tags left of the location."""
+    def __init__(self, continuation):
+        self.continuation=continuation
+        super().__init__()
+
+    def _update_text(self):
+        if not self.full_text:return
+        prefix='风险：'
+        tags=self.full_text.removeprefix(prefix).split('、')
+        first=prefix
+        for index,tag in enumerate(tags):
+            proposed=first+(' ' if index else '')+tag
+            if self.fontMetrics().horizontalAdvance(proposed)>self.contentsRect().width()-2:
+                rest=tags[index:]
+                break
+            first=proposed
+        else:rest=[]
+        if first!=self.text():self.setText(first)
+        self.continuation.set_tags(rest)
+
 
 class BadgeLabel(QLabel):
     def __init__(self,text,icon,parent=None):

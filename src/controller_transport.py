@@ -243,13 +243,14 @@ class ControllerTransport:
         if channel is None:
             return None
         delay_request = "/delay?" in path
+        optional_probe = delay_request or path.partition("?")[0] == "/dns/query"
         timeout_match = re.search(r"[?&]timeout=(\d+)", path)
         timeout = min(int(timeout_match[1]) / 1000 + 1, 20) if timeout_match else 2
         try:
             try:
                 status, raw = self._exchange(channel, path, timeout, owner=owner) if owner is not None else self._exchange(channel, path, timeout)
             except OSError:
-                if delay_request or (owner is not None and owner.isInterruptionRequested()):raise
+                if optional_probe or (owner is not None and owner.isInterruptionRequested()):raise
                 # A busy/recycling local pipe is not evidence that the proxy
                 # stopped. Retry once before discarding controller state.
                 time.sleep(.1)
@@ -270,7 +271,7 @@ class ControllerTransport:
             if owner is not None and owner.isInterruptionRequested():return None
             self.last_error = f"内核接口读取失败: {type(exc).__name__}"
             LOG.warning("controller request failed endpoint=%s error=%s detail=%s", "delay" if delay_request else path, type(exc).__name__, str(exc)[:180])
-            # A single node timing out must not disconnect the healthy API.
-            if not delay_request:
+            # An upstream DNS/delay failure does not establish controller loss.
+            if not optional_probe:
                 self.mark_dead(channel)
             return None

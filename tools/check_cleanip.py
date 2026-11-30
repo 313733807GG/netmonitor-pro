@@ -23,14 +23,11 @@ def main():
     group=snapshot['proxies'].get(q.PROBE_GROUP,{})
     if group.get('now')!='REJECT':raise ValueError('已有检测正在运行，请稍后再查')
     ip=public_ip(sys.argv[1]) if len(sys.argv)>1 else None
-    if not pipe.select_probe_node(target['node']):raise ValueError('无法设置专用检测出口')
-    try:
+    with q.selected_probe_node(pipe,target['node']):
         if ip is None:
             raw,_=q.proxy_get(pipe,'ipv4.icanhazip.com','/',q.PROBE_PORT,target['node'],max_bytes=128)
             ip=public_ip(raw.decode('ascii'),4)
         result=Client(pipe,target['node'],key).query(ip)
-    finally:
-        if not pipe.select_probe_node('REJECT'):raise ValueError('专用组恢复失败，请检查代理控制接口')
     print(json.dumps(result,ensure_ascii=False,indent=2))
 
 if __name__=='__main__':

@@ -13,7 +13,16 @@ class QualityEvidence:
         base=key[:2];node=self.nodes.setdefault(base,{'records':OrderedDict(),'ips':set()})
         self.nodes.move_to_end(base)
         node.pop('views',None)
-        if result.get('discovery'):node['discovery']=copy.deepcopy(result['discovery'])
+        if result.get('discovery'):
+            discovery=copy.deepcopy(result['discovery'])
+            family=result.get('mode')
+            if family in ('4','6'):
+                other='6' if family=='4' else '4'
+                prior=node.get('discovery',{})
+                if other not in discovery.get('ips',{}) and other not in discovery.get('errors',{}):
+                    for field in ('ips','errors'):
+                        if other in prior.get(field,{}):discovery.setdefault(field,{})[other]=prior[field][other]
+            node['discovery']=discovery
         if len(self.nodes)>128:self.nodes.popitem(last=False)
         for ip in result.get('observed_ips',[]):
             try:node['ips'].add(str(ipaddress.ip_address(ip)))
@@ -22,7 +31,7 @@ class QualityEvidence:
         observations.extend({'source':s,'data':result[s]} for s in ('ippure','cleanip') if result.get(s))
         for o in observations:
             s=o['source'];item=o['data'];ip=item.get('ip')
-            if s not in ('ippure','cleanip') or not family_label(item):continue
+            if s not in ('ippure','cleanip','ipin') or not family_label(item):continue
             node['records'][(s,ip)]=dict(copy.deepcopy(item),_observed_at=item.get('_observed_at') or result.get('time',''));node['records'].move_to_end((s,ip));node['ips'].add(ip)
         while len(node['records'])>32:node['records'].popitem(last=False)
         # Track protocol evidence, not an unbounded address history.
